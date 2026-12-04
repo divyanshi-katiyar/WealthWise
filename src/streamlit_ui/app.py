@@ -27,6 +27,36 @@ from src.streamlit_ui.charts import spending_chart, cashflow_chart, investment_g
 
 st.set_page_config(page_title="WealthWise AI", page_icon="💰", layout="wide")
 
+# --- Header detection (self-contained) -----------------------------------
+# Finds the real table header in bank statements with different wording
+# (Txn Date, Transaction Date, Withdrawal/Deposit, Debit Amount, Dr/Cr ...).
+# Defined here so it overrides the older strip_preamble imported from ingest.py.
+import re as _re
+
+_HDR_DATE = {"date", "transaction date", "txn date", "tran date", "value date",
+             "posting date", "trans date", "date of transaction"}
+_HDR_MONEY = {"amount", "amt", "transaction amount", "txn amount",
+              "debit", "debit amount", "withdrawal", "withdrawal amt", "withdrawal amt.",
+              "withdrawal amount", "dr", "paid out",
+              "credit", "credit amount", "deposit", "deposit amt", "deposit amt.",
+              "deposit amount", "cr", "paid in"}
+
+
+def _hdr(v) -> str:
+    s = _re.sub(r"\(.*?\)", "", str(v)).lower()
+    return _re.sub(r"\s+", " ", s).strip()
+
+
+def strip_preamble(raw):
+    for i in range(min(len(raw), 40)):
+        row = {_hdr(v) for v in raw.iloc[i].tolist()}
+        if row & _HDR_DATE and row & _HDR_MONEY:
+            body = raw.iloc[i + 1:].copy()
+            body.columns = [str(v).strip() for v in raw.iloc[i].tolist()]
+            return body.reset_index(drop=True)
+    return None
+
+
 # --- Theme / custom styling ---------------------------------------------
 ACCENT = "#10b981"        # emerald
 ACCENT_DARK = "#059669"
