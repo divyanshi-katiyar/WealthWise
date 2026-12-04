@@ -5,11 +5,7 @@ dashboard showing KPIs, budgets, and charts.
 
     streamlit run src/streamlit_ui/app.py
 """
-import sys
-from pathlib import Path
 
-# Make the repo root importable on Streamlit Cloud (so `from src...` works)
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import io
 import uuid
 
@@ -19,7 +15,7 @@ import streamlit as st
 from src.backend.wealthwise.agent import chat
 from src.backend.wealthwise.data import generate_transactions
 from src.backend.wealthwise.dashboard import dashboard_snapshot, snapshot_summary
-from src.backend.wealthwise.ingest import normalize, strip_preamble, detect_currency, CURRENCY_SYMBOLS
+from src.backend.wealthwise.ingest import normalize, strip_preamble, detect_currency, CURRENCY_SYMBOLS, read_statement_csv
 from src.backend.wealthwise.tools.calculators import calculate_investment_growth
 from src.backend.wealthwise.tools.transaction_tools import set_active_transactions
 from src.streamlit_ui.charts import spending_chart, cashflow_chart, investment_growth_chart
@@ -140,10 +136,7 @@ def handle_upload(uploaded_file):
         if name.endswith((".xlsx", ".xls")):
             raw = pd.read_excel(io.BytesIO(raw_bytes), header=None, dtype=str)
         else:
-            try:
-                raw = pd.read_csv(io.BytesIO(raw_bytes), header=None, dtype=str, encoding="utf-8-sig")
-            except UnicodeDecodeError:
-                raw = pd.read_csv(io.BytesIO(raw_bytes), header=None, dtype=str, encoding="cp1252")
+            raw = read_statement_csv(raw_bytes)
         df = normalize(strip_preamble(raw))
         if df is None or df.empty:
             st.sidebar.error("Couldn't find a Date + Debit/Credit table.")
