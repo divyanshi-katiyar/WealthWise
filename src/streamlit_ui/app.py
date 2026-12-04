@@ -146,9 +146,17 @@ def handle_upload(uploaded_file):
             raw = read_statement_csv(raw_bytes)
         parsed = strip_preamble(raw)
         if parsed is None:
+            import src.backend.wealthwise.ingest as _ing
+            dbg = (
+                f"ingest file: {_ing.__file__}\n"
+                f"new header code loaded: {hasattr(_ing, '_DATE_ALIASES')}\n"
+                f"table shape read: {raw.shape}\n"
+                f"first rows: {raw.head(4).values.tolist()}"
+            )
             st.session_state.upload_msg = (
                 "error", "Couldn't find the table header row. It needs a date column "
-                         "plus Debit/Credit/Withdrawal/Deposit/Amount columns.")
+                         "plus Debit/Credit/Withdrawal/Deposit/Amount columns.\n\n"
+                         f"```\n{dbg}\n```")
             return
         df = normalize(parsed)
         if df is None or df.empty:
