@@ -9,6 +9,11 @@ dashboard showing KPIs, budgets, and charts.
 import io
 import uuid
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 import pandas as pd
 import streamlit as st
 
