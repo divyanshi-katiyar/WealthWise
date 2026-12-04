@@ -7,11 +7,11 @@ dashboard showing KPIs, budgets, and charts.
 """
 
 import io
-import uuid
-
 import sys
+import uuid
 from pathlib import Path
 
+# Make the repo root importable (Streamlit Cloud doesn't add it).
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import pandas as pd
@@ -115,6 +115,8 @@ if "uploaded_df" not in st.session_state:
     st.session_state.uploaded_df = None
 if "currency" not in st.session_state:
     st.session_state.currency = "USD"
+if "upload_msg" not in st.session_state:
+    st.session_state.upload_msg = None  # (kind, text) shown in the sidebar
 
 
 def _is_connection_error(exc: Exception) -> bool:
@@ -142,16 +144,26 @@ def handle_upload(uploaded_file):
             raw = pd.read_excel(io.BytesIO(raw_bytes), header=None, dtype=str)
         else:
             raw = read_statement_csv(raw_bytes)
-        df = normalize(strip_preamble(raw))
+        parsed = strip_preamble(raw)
+        if parsed is None:
+            st.session_state.upload_msg = (
+                "error", "Couldn't find the table header row. It needs a date column "
+                         "plus Debit/Credit/Withdrawal/Deposit/Amount columns.")
+            return
+        df = normalize(parsed)
         if df is None or df.empty:
-            st.sidebar.error("Couldn't find a Date + Debit/Credit table.")
+            st.session_state.upload_msg = (
+                "error", f"Found the table but no valid rows. Columns seen: {list(parsed.columns)}")
             return
         st.session_state.uploaded_df = df
         st.session_state.currency = detect_currency(raw)
         st.session_state.messages = []
         st.session_state.thread_id = str(uuid.uuid4())
+        st.session_state.upload_msg = (
+            "success", f"Loaded {len(df)} transactions "
+                      f"({df.Date.min():%d %b %Y} to {df.Date.max():%d %b %Y}).")
     except Exception as e:
-        st.sidebar.error(f"Error parsing file: {e}")
+        st.session_state.upload_msg = ("error", f"Error parsing file: {type(e).__name__}: {e}")
 
 # --- Header --------------------------------------------------------------
 st.markdown(
@@ -176,10 +188,15 @@ with st.sidebar:
             handle_upload(uploaded_file)
             st.rerun()
 
+    if st.session_state.upload_msg:
+        kind, text = st.session_state.upload_msg
+        (st.success if kind == "success" else st.error)(text)
+
     if st.session_state.uploaded_df is not None:
         if st.button("🔄 Reset to sample data", use_container_width=True):
             st.session_state.uploaded_df = None
             st.session_state.currency = "USD"
+            st.session_state.upload_msg = None
             st.rerun()
 
     st.divider()
