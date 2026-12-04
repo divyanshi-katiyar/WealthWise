@@ -64,15 +64,16 @@ def read_statement_csv(raw_bytes: bytes) -> pd.DataFrame:
     width = max((len(r) for r in rows), default=0)
     return pd.DataFrame([r + [""] * (width - len(r)) for r in rows], dtype=str)
 
+_DATE_ALIASES = set(_ALIASES["date"])
+_AMOUNT_ALIASES = set(_ALIASES["amount"]) | set(_ALIASES["debit"]) | set(_ALIASES["credit"])
+
 def strip_preamble(raw: pd.DataFrame) -> pd.DataFrame | None:
-    """Bank statements (e.g. SBI) put account-info rows above the transaction
-    table. Read with header=None, then find the real header row (the one naming
-    a date column plus a debit/credit/amount column) and reframe from there."""
+    """Find the real header row: it must contain a known date column name
+    plus a known amount/debit/credit column name (Txn Date, Debit Amount,
+    Withdrawal Amount (INR), Dr/Cr ...). Everything above it is preamble."""
     for i in range(min(len(raw), 40)):
-        row = [_clean_header(v) for v in raw.iloc[i].tolist()]
-        if "date" in row and any(c in row for c in
-                                 ("debit", "credit", "amount", "withdrawal amt",
-                                  "deposit amt", "withdrawal amt.", "deposit amt.")):
+        row = {_clean_header(v) for v in raw.iloc[i].tolist()}
+        if row & _DATE_ALIASES and row & _AMOUNT_ALIASES:
             body = raw.iloc[i + 1:].copy()
             body.columns = [str(v).strip() for v in raw.iloc[i].tolist()]
             return body.reset_index(drop=True)
@@ -170,19 +171,62 @@ _MERCHANT_KEYWORDS = {
     "coursera": "Education", "byju": "Education", "unacademy": "Education",
 }
 
-def _keyword_category(merchant: str) -> str | None:
-    s = merchant.lower()
-    for kw, cat in _MERCHANT_KEYWORDS.items():
-        if kw in s:
-            return cat
+_MERCHANT_KEYWORDS.update({
+    # Housing
+    "rent": "Housing", "apartment": "Housing", "landlord": "Housing",
+    "society maintenance": "Housing", "property": "Housing",
+    # Groceries
+    "reliance smart": "Groceries", "smart bazaar": "Groceries",
+    "supermarket": "Groceries", "kirana": "Groceries", "more retail": "Groceries",
+    "grocery": "Groceries", "vegetable": "Groceries",
+    # Dining
+    "barbeque": "Dining", "pizza": "Dining", "burger": "Dining",
+    "bakery": "Dining", "starbucks": "Dining", "chaayos": "Dining",
+    "haldiram": "Dining", "food": "Dining",
+    # Shopping
+    "home centre": "Shopping", "croma": "Shopping", "reliance digital": "Shopping",
+    "electronics": "Shopping", "ikea": "Shopping", "decathlon": "Shopping",
+    "lifestyle": "Shopping", "pantaloons": "Shopping", "westside": "Shopping",
+    "trends": "Shopping", "shopping": "Shopping",
+    # Utilities
+    "water bill": "Utilities", "municipal": "Utilities", "gas bill": "Utilities",
+    "bsnl": "Utilities", "bill payment": "Utilities", "bbps": "Utilities",
+    # Healthcare
+    "cult": "Healthcare", "gym": "Healthcare", "fitness": "Healthcare",
+    "health insurance": "Healthcare", "diagnostic": "Healthcare", "dental": "Healthcare",
+    # Education
+    "tuition": "Education", "school": "Education", "college": "Education",
+    "course": "Education", "book": "Education",
+})
+# Longest keywords first so "reliance smart" beats a shorter overlapping match.
+_KEYWORD_ORDER = sorted(_MERCHANT_KEYWORDS, key=len, reverse=True)
+
+def _keyword_category(text: str) -> str | None:
+    """Match keywords on word boundaries. Short keywords (<=4 letters) must be
+    whole words so 'cred' doesn't match 'CREDIT' and 'ola' doesn't match
+    'kolkata'; longer ones match as a word prefix ('domino' -> 'dominos')."""
+    s = str(text).lower()
+    for kw in _KEYWORD_ORDER:
+        tail = r"(?![a-z0-9])" if len(kw) <= 4 else ""
+        if re.search(r"(?<![a-z0-9])" + re.escape(kw) + tail, s):
+            return _MERCHANT_KEYWORDS[kw]
     return None
 
+_REFUND_RE = re.compile(r"refund|reversal|chargeback", re.IGNORECASE)
+
+def _rule_category(desc: str, merchant: str, amt: float) -> str | None:
+    """Free, offline rules. Money coming in is Income unless it is a refund,
+    in which case it takes the category of the merchant that refunded it."""
+    if amt > 0 and not _REFUND_RE.search(desc):
+        return "Income"
+    return _keyword_category(merchant) or _keyword_category(desc)
+
 def _auto_categorize(df: pd.DataFrame) -> list[str]:
-    """Categorize by extracted merchant. Known Indian merchants are matched for
-    free via a keyword map; unknown merchants go to the LLM (deduped, capped at
-    50 to bound cost); the rest default to Income (credits) / Transfers (debits).
-    """
-    base = [_keyword_category(m) for m in df["Merchant"]]
+    """Rules first (free, works with no API key or quota). Only transactions the
+    rules can't place go to the LLM (deduped, capped at 50); if the LLM is
+    unavailable they fall back to Transfers (debits) / Income (credits)."""
+    base = [_rule_category(d, m, a)
+            for d, m, a in zip(df["Description"], df["Merchant"], df["Amount"])]
 
     todo = sorted({m for m, c in zip(df["Merchant"], base) if c is None})
     mapping: dict[str, str] = {}
@@ -191,7 +235,7 @@ def _auto_categorize(df: pd.DataFrame) -> list[str]:
             amt = float(df.loc[df.Merchant == m, "Amount"].iloc[0])
             try:
                 mapping[m] = categorize_transaction(redact(m), amt).category
-            except Exception:  # noqa: BLE001 - offline/blocked -> heuristic fallback
+            except Exception:  # noqa: BLE001 - offline/quota -> fallback below
                 pass
 
     out = []
