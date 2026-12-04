@@ -44,8 +44,9 @@ def _money(series: pd.Series) -> pd.Series:
 _KNOWN_HEADERS = {a for aliases in _ALIASES.values() for a in aliases}
 
 def _clean_header(v) -> str:
-    """Lower-case a header cell and drop unit suffixes: 'Debit (USD)' -> 'debit'."""
+    """Normalize column names and remove currency suffixes."""
     s = re.sub(r"\(.*?\)", "", str(v)).lower()
+    s = re.sub(r"[^a-z0-9]+", " ", s)
     return re.sub(r"\s+", " ", s).strip()
 
 def read_statement_csv(raw_bytes: bytes) -> pd.DataFrame:
@@ -68,15 +69,23 @@ _DATE_ALIASES = set(_ALIASES["date"])
 _AMOUNT_ALIASES = set(_ALIASES["amount"]) | set(_ALIASES["debit"]) | set(_ALIASES["credit"])
 
 def strip_preamble(raw: pd.DataFrame) -> pd.DataFrame | None:
-    """Find the real header row: it must contain a known date column name
-    plus a known amount/debit/credit column name (Txn Date, Debit Amount,
-    Withdrawal Amount (INR), Dr/Cr ...). Everything above it is preamble."""
+    """Find the transaction header row, even when metadata rows exist."""
+
     for i in range(min(len(raw), 40)):
         row = {_clean_header(v) for v in raw.iloc[i].tolist()}
-        if row & _DATE_ALIASES and row & _AMOUNT_ALIASES:
+
+        has_date = bool(row & _DATE_ALIASES)
+        has_amount = bool(row & _AMOUNT_ALIASES)
+        has_description = bool(row & set(_ALIASES["description"]))
+
+        if has_date and has_amount and has_description:
+            headers = [_clean_header(v) for v in raw.iloc[i].tolist()]
+
             body = raw.iloc[i + 1:].copy()
-            body.columns = [str(v).strip() for v in raw.iloc[i].tolist()]
+            body.columns = headers
+
             return body.reset_index(drop=True)
+
     return None
 
 def _parse_dates(series: pd.Series) -> pd.Series:
