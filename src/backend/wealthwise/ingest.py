@@ -18,14 +18,18 @@ def detect_currency(raw: pd.DataFrame) -> str:
 # Real bank statements name columns many ways. Map each field to its aliases.
 _ALIASES = {
     "date": ("date", "transaction date", "txn date", "tran date", "value date",
-             "posting date", "trans date", "date of transaction"),
+             "posting date", "trans date", "date of transaction", "txn. date",
+             "transaction date (dd/mm/yyyy)", "booking date"),
     "description": ("description", "narration", "particulars", "details",
-                    "remarks", "transaction details", "payee", "transaction remarks"),
+                    "remarks", "transaction details", "payee", "transaction remarks",
+                    "narrative", "memo", "name", "transaction description"),
     "amount": ("amount", "amt", "transaction amount", "txn amount"),
     "debit": ("debit", "debit amount", "withdrawal", "withdrawal amt",
-              "withdrawal amt.", "withdrawal amount", "dr", "paid out"),
+              "withdrawal amt.", "withdrawal amount", "dr", "paid out", "withdrawals",
+              "debits", "money out", "debit amt", "debit amt."),
     "credit": ("credit", "credit amount", "deposit", "deposit amt",
-               "deposit amt.", "deposit amount", "cr", "paid in"),
+               "deposit amt.", "deposit amount", "cr", "paid in", "deposits",
+               "credits", "money in", "credit amt", "credit amt."),
     "category": ("category", "type"),
 }
 
@@ -41,21 +45,60 @@ def _money(series: pd.Series) -> pd.Series:
     cleaned = series.astype(str).str.replace(r"[^\d.\-]", "", regex=True)
     return pd.to_numeric(cleaned, errors="coerce")
 
+
+def read_statement_csv(raw_bytes: bytes) -> pd.DataFrame:
+    """Read a bank-statement CSV whose preamble rows have fewer columns than the
+    table (e.g. 'Currency,USD' above a 6-column table). Plain read_csv fails
+    with 'Expected 1 fields in line 2, saw 2', so parse row-by-row, then pad."""
+    import csv, io
+    for enc in ("utf-8-sig", "cp1252"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    head = "\n".join(text.splitlines()[:60])
+    delim = max([",", ";", "\t", "|"], key=head.count)
+    rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    width = max((len(r) for r in rows), default=0)
+    rows = [r + [None] * (width - len(r)) for r in rows]
+    return pd.DataFrame(rows, dtype=object)
+
+def _clean_header(v) -> str:
+    """'Debit (USD)' / 'Amount (INR)' -> 'debit' / 'amount' for matching."""
+    return re.sub(r"\s*[\(\[].*?[\)\]]", "", str(v)).strip().lower()
+
 _KNOWN_HEADERS = {a for aliases in _ALIASES.values() for a in aliases}
 
 def strip_preamble(raw: pd.DataFrame) -> pd.DataFrame | None:
     """Bank statements (e.g. SBI) put account-info rows above the transaction
     table. Read with header=None, then find the real header row (the one naming
-    a date column plus a debit/credit/amount column) and reframe from there."""
-    for i in range(min(len(raw), 40)):
-        row = [str(v).lower().strip() for v in raw.iloc[i].tolist()]
-        if "date" in row and any(c in row for c in
-                                 ("debit", "credit", "amount", "withdrawal amt",
-                                  "deposit amt", "withdrawal amt.", "deposit amt.")):
+    a date column plus a debit/credit/amount column) and reframe from there.
+    Accepts every alias in _ALIASES (Txn Date, Withdrawal Amt., Narration...)."""
+    dates = set(_ALIASES["date"])
+    money = set(_ALIASES["amount"]) | set(_ALIASES["debit"]) | set(_ALIASES["credit"])
+    for i in range(min(len(raw), 60)):
+        row = [_clean_header(v) for v in raw.iloc[i].tolist()]
+        if any(c in dates for c in row) and any(c in money for c in row):
             body = raw.iloc[i + 1:].copy()
-            body.columns = [str(v).strip() for v in raw.iloc[i].tolist()]
+            names = [str(v).strip() if pd.notna(v) else "" for v in raw.iloc[i].tolist()]
+            body.columns = names
+            # Drop blank-named and duplicate columns (e.g. two 'Balance'), which
+            # would otherwise make df[col] return a DataFrame and crash.
+            keep = [j for j, n in enumerate(names) if n and n not in names[:j]]
+            body = body.iloc[:, keep]
             return body.reset_index(drop=True)
     return None
+
+def _parse_dates(series: pd.Series) -> pd.Series:
+    """ISO dates (YYYY-MM-DD) must NOT be parsed day-first, or 2026-11-01
+    becomes 11 Jan and any day > 12 is dropped. Other formats stay day-first."""
+    s = series.astype(str).str.strip()
+    iso = s.str.match(r"^\d{4}-\d{1,2}-\d{1,2}")
+    out = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+    out[iso] = pd.to_datetime(s[iso], errors="coerce", format="mixed")
+    out[~iso] = pd.to_datetime(s[~iso], errors="coerce", dayfirst=True, format="mixed")
+    return out
 
 def normalize(df: pd.DataFrame) -> pd.DataFrame | None:
     """Map a real bank-statement CSV to Date/Description/Amount(/Category).
@@ -66,7 +109,7 @@ def normalize(df: pd.DataFrame) -> pd.DataFrame | None:
     """
     if df is None:
         return None
-    cols = {c.lower().strip(): c for c in df.columns}
+    cols = {_clean_header(c): c for c in df.columns}
     date_c, desc_c = _pick(cols, "date"), _pick(cols, "description")
     amt_c = _pick(cols, "amount")
     deb_c, cred_c = _pick(cols, "debit"), _pick(cols, "credit")
@@ -83,7 +126,7 @@ def normalize(df: pd.DataFrame) -> pd.DataFrame | None:
 
     out = pd.DataFrame({
         # dayfirst=True: most non-US banks use DD/MM/YYYY.
-        "Date": pd.to_datetime(df[date_c], errors="coerce", dayfirst=True),
+        "Date": _parse_dates(df[date_c]),
         "Description": df[desc_c].astype(str).str.strip(),
         "Amount": amount,
     })
